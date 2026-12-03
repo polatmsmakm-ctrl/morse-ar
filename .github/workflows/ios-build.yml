@@ -1,0 +1,118 @@
+name: iOS Build (IPA)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "Build configuration"
+        type: choice
+        options: [Release, Debug]
+        default: Release
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest stable Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v -i -E "beta|rc" | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+          xcrun swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Lint plists
+        run: plutil -lint Config/*.plist Config/*.entitlements
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build archive (unsigned)
+        run: |
+          set -o pipefail
+          mkdir -p build
+          xcodebuild archive \
+            -project MorseAR.xcodeproj \
+            -scheme MorseAR \
+            -configuration "$CONFIGURATION" \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath build/MorseAR.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee build/xcodebuild.log | grep -E "error:|warning: .*deprecated|BUILD|ARCHIVE|\*\*" || true
+          test -d build/MorseAR.xcarchive/Products/Applications/MorseAR.app
+
+      - name: Package IPA
+        run: |
+          set -e
+          APP=build/MorseAR.xcarchive/Products/Applications/MorseAR.app
+          echo "Embedded extensions:"; ls "$APP/PlugIns"
+          rm -rf build/ipa && mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          PAYLOAD_APP=build/ipa/Payload/MorseAR.app
+          # Ad-hoc signature only to embed the entitlements (App Group) so the signing
+          # tool (Sideloadly) can read them. Sideloadly replaces it with your own signature.
+          codesign -f -s - --entitlements Config/Keyboard.entitlements "$PAYLOAD_APP/PlugIns/MorseARKeyboard.appex" || echo "::warning::ad-hoc sign keyboard failed"
+          codesign -f -s - "$PAYLOAD_APP/PlugIns/MorseARWidget.appex" || echo "::warning::ad-hoc sign widget failed"
+          codesign -f -s - --entitlements Config/App.entitlements "$PAYLOAD_APP" || echo "::warning::ad-hoc sign app failed"
+          cd build/ipa && zip -qry ../../MorseAR.ipa Payload
+          cd ../..
+          ls -lh MorseAR.ipa
+          echo "### ✅ MorseAR.ipa built (${CONFIGURATION}, unsigned – sign with Sideloadly)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MorseAR-ipa-${{ github.run_number }}
+          path: MorseAR.ipa
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: MORSE AR build ${{ github.run_number }}
+          body: |
+            Unsigned IPA (${{ env.CONFIGURATION }}). Install with Sideloadly using your Apple ID.
+            Commit: ${{ github.sha }}
+          files: MorseAR.ipa
+          make_latest: true
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          echo "### ❌ Build failed" >> "$GITHUB_STEP_SUMMARY"
+          if [ -f build/xcodebuild.log ]; then
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            grep -E "error:|fatal error|Undefined symbol" build/xcodebuild.log | sort -u | head -80 | tee -a "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
